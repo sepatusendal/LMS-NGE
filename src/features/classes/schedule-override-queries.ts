@@ -72,7 +72,7 @@ export async function fetchAllScheduleOverrides(): Promise<ScheduleOverride[]> {
  * override also hands that teacher a Wednesday slot. Checked here as the
  * missing other half of the conflict check (the reverse direction — a new
  * temp schedule checked against recurring overrides — already happens in
- * collectTemporaryScheduleConflicts, temporary-schedules/queries.ts). */
+ * findPlanConflicts, temporary-schedules/planning.ts). */
 async function findTemporaryScheduleConflictForRecurringSlot(params: {
   teacherId: string;
   dayOfWeek: number;
