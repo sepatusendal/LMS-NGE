@@ -1,7 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { useLocale, useTranslations } from "next-intl";
+import { useCallback, useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DataTable } from "@/components/shared/data-table";
@@ -14,39 +14,32 @@ import type { TemporaryScheduleBatch } from "@/features/temporary-schedules/sche
 export default function TemporarySchedulesPage() {
   const t = useTranslations("admin.temporarySchedules");
   const tDay = useTranslations("jadwal.day");
-  const locale = useLocale();
   const { data: batches, isLoading, isError } = useTemporarySchedules();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingBatch, setEditingBatch] = useState<TemporaryScheduleBatch | null>(null);
+  // Bumped on every opening so the form starts over from that batch.
+  const [dialogSession, setDialogSession] = useState(0);
+
+  const openEditor = useCallback((batch: TemporaryScheduleBatch | null) => {
+    setEditingBatch(batch);
+    setDialogSession((n) => n + 1);
+    setDialogOpen(true);
+  }, []);
 
   const dayLabel = useMemo(() => buildDayLabelShort(tDay), [tDay]);
   const columns = useMemo(
-    () =>
-      createTemporaryScheduleColumns(t, locale, dayLabel, (batch) => {
-        setEditingBatch(batch);
-        setDialogOpen(true);
-      }),
-    [t, locale, dayLabel],
+    () => createTemporaryScheduleColumns(t, dayLabel, openEditor),
+    [t, dayLabel, openEditor],
   );
-
-  function handleDialogOpenChange(open: boolean) {
-    setDialogOpen(open);
-    if (!open) setEditingBatch(null);
-  }
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-72">
           <h1 className="text-xl font-semibold">{t("title")}</h1>
           <p className="text-muted-foreground text-sm">{t("subtitle")}</p>
         </div>
-        <Button
-          onClick={() => {
-            setEditingBatch(null);
-            setDialogOpen(true);
-          }}
-        >
+        <Button onClick={() => openEditor(null)}>
           <Plus />
           {t("addTitle")}
         </Button>
@@ -60,7 +53,12 @@ export default function TemporarySchedulesPage() {
         searchPlaceholder={t("searchPlaceholder")}
       />
 
-      <TemporaryScheduleDialog open={dialogOpen} onOpenChange={handleDialogOpenChange} editingBatch={editingBatch} />
+      <TemporaryScheduleDialog
+        key={dialogSession}
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        editingBatch={editingBatch}
+      />
     </div>
   );
 }

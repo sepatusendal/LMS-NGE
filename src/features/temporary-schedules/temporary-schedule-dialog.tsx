@@ -1,65 +1,84 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { toast } from "sonner";
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2 } from "lucide-react";
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { useClasses } from "@/features/classes/use-classes";
-import { buildDayOptions, GRADE_BAND_OPTIONS, type GradeBand } from "@/features/classes/schema";
-import { useSchools } from "@/features/schools/use-schools";
+import { buildDayLabel, buildDayOptions } from "@/features/classes/schema";
 import { useTeachers } from "@/features/teachers/use-teachers";
-import { useAllScheduleOverrides } from "@/features/classes/use-schedule-overrides";
+import { cn } from "@/lib/utils";
+import { ClassPicker } from "./class-picker";
+import { classCardId, ClassScheduleCard, type ConflictAction } from "./class-schedule-card";
+import {
+  addClasses,
+  addExtraDay,
+  applyWeeklyTimes,
+  clearCustomTimes,
+  moveClassToo,
+  removeClasses,
+  removeExtraDay,
+  resetSessionTime,
+  setSessionIncluded,
+  setSessionTime,
+  setSubstitute,
+} from "./draft";
+import {
+  checkDateRange,
+  evaluateSchedule,
+  groupConflicts,
+  MAX_RANGE_DAYS,
+  meetsWeeklyOn,
+  usualTeacherId,
+  type ConflictGroup,
+  type Evaluation,
+  type PlanningClass,
+  type PlanningOverride,
+} from "./planning";
 import {
   ALL_DAYS_OF_WEEK,
-  buildTemporaryScheduleSchema,
+  emptyTemporaryScheduleInput,
   type TemporaryScheduleBatch,
   type TemporaryScheduleInput,
 } from "./schema";
 import {
   useCreateTemporarySchedule,
-  useTemporaryScheduleConflictsPreview,
+  useTemporaryRows,
   useUpdateTemporarySchedule,
+  useWeeklySchedule,
 } from "./use-temporary-schedules";
 
-const EMPTY_VALUES: TemporaryScheduleInput = {
-  classIds: [],
-  teacherOverrides: {},
-  label: "",
-  dateFrom: "",
-  dateTo: "",
-  daysOfWeek: ALL_DAYS_OF_WEEK,
-  startTime: "",
-  endTime: "",
-};
+const NO_OVERRIDES: PlanningOverride[] = [];
 
-function batchToValues(batch: TemporaryScheduleBatch): TemporaryScheduleInput {
-  const teacherOverrides: Record<string, string> = {};
-  Object.entries(batch.substituteTeacherByClass).forEach(([classId, sub]) => {
-    teacherOverrides[classId] = sub.teacherId;
-  });
-  return {
-    classIds: batch.classIds,
-    teacherOverrides,
-    label: batch.label ?? "",
-    dateFrom: batch.dateFrom,
-    dateTo: batch.dateTo,
-    daysOfWeek: batch.daysOfWeek.map(String),
-    startTime: batch.startTime,
-    endTime: batch.endTime,
-  };
+function scrollToClass(classId: string) {
+  // After React has rendered a card that may only just have been added.
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() =>
+      document.getElementById(classCardId(classId))?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+    ),
+  );
 }
 
+/** Whether picking this teacher as substitute would change anything: not when
+ * they already teach the class on every one of its weekly days. */
+function canSubstitute(cls: PlanningClass, overrides: PlanningOverride[], teacherId: string): boolean {
+  const weeklyDays = ALL_DAYS_OF_WEEK.filter((d) => meetsWeeklyOn(cls, overrides, d));
+  if (weeklyDays.length === 0) return cls.teacherId !== teacherId;
+  return weeklyDays.some((d) => usualTeacherId(cls, overrides, d) !== teacherId);
+}
+
+/** Mount with a new `key` for every opening: the form takes its starting values
+ * from `editingBatch` once. */
 export function TemporaryScheduleDialog({
   open,
   onOpenChange,
@@ -73,341 +92,449 @@ export function TemporaryScheduleDialog({
   const t = useTranslations("admin.temporarySchedules");
   const tCommon = useTranslations("common");
   const tDay = useTranslations("jadwal.day");
+  const dayOptions = useMemo(() => buildDayOptions(tDay), [tDay]);
+  const dayLabel = useMemo(() => buildDayLabel(tDay), [tDay]);
+
+  const [initial] = useState<TemporaryScheduleInput>(() => editingBatch?.input ?? emptyTemporaryScheduleInput());
+  const [draft, setDraft] = useState(initial);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
   const { data: classes } = useClasses(undefined, open);
-  const { data: schools } = useSchools();
   const { data: allTeachers } = useTeachers();
-  const { data: overrides } = useAllScheduleOverrides(open);
+  const weeklyQuery = useWeeklySchedule(open);
+  const rowsQuery = useTemporaryRows(draft.dateFrom, draft.dateTo, open);
   const createSchedule = useCreateTemporarySchedule();
   const updateSchedule = useUpdateTemporarySchedule();
-  const isEditing = Boolean(editingBatch);
-  const dayOptions = useMemo(() => buildDayOptions(tDay), [tDay]);
-
-  const schema = useMemo(() => buildTemporaryScheduleSchema(t), [t]);
-  const {
-    register,
-    handleSubmit,
-    reset,
-    watch,
-    setValue,
-    formState: { errors },
-  } = useForm<TemporaryScheduleInput>({
-    resolver: zodResolver(schema),
-    defaultValues: EMPTY_VALUES,
-  });
-
-  const [schoolFilter, setSchoolFilter] = useState<string>("");
-  const [teacherFilter, setTeacherFilter] = useState<string>("");
-  const [search, setSearch] = useState("");
-  const classIds = watch("classIds");
-  const teacherOverrides = watch("teacherOverrides");
-  const daysOfWeek = watch("daysOfWeek");
-  const dateFrom = watch("dateFrom");
-  const dateTo = watch("dateTo");
-  const startTime = watch("startTime");
-  const endTime = watch("endTime");
-
-  useEffect(() => {
-    if (!open) return;
-    reset(editingBatch ? batchToValues(editingBatch) : EMPTY_VALUES);
-    setSchoolFilter("");
-    setTeacherFilter("");
-    setSearch("");
-    // Only re-run when the dialog opens or the target batch changes, not on every keystroke.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editingBatch?.batchId]);
-
-  const teachers = useMemo(() => {
-    return (allTeachers ?? [])
-      .filter((t) => t.isActive)
-      .map((t): [string, string] => [t.id, t.fullName])
-      .sort((a, b) => a[1].localeCompare(b[1]));
-  }, [allTeachers]);
-
-  // A class's *effective* teachers include whoever statically owns it plus
-  // anyone covering it on a split day via class_schedule_overrides — e.g. a
-  // class named "Belgrade" statically owned by another teacher can still be
-  // taught by Edy on specific days, and the teacher filter should find it.
-  const effectiveTeachersByClass = useMemo(() => {
-    const map = new Map<string, Set<string>>();
-    (classes ?? []).forEach((c) => map.set(c.id, new Set([c.teacherId])));
-    (overrides ?? []).forEach((o) => {
-      if (!map.has(o.classId)) map.set(o.classId, new Set());
-      map.get(o.classId)!.add(o.teacherId);
-    });
-    return map;
-  }, [classes, overrides]);
-
-  const visibleClasses = useMemo(() => {
-    return (classes ?? []).filter((c) => {
-      if (schoolFilter && c.schoolId !== schoolFilter) return false;
-      if (teacherFilter && !effectiveTeachersByClass.get(c.id)?.has(teacherFilter)) return false;
-      if (search && !c.name.toLowerCase().includes(search.toLowerCase())) return false;
-      return true;
-    });
-  }, [classes, schoolFilter, teacherFilter, search, effectiveTeachersByClass]);
-
-  // Debounce so the conflict check doesn't fire on every keystroke.
-  const [debounced, setDebounced] = useState<TemporaryScheduleInput>(EMPTY_VALUES);
-  useEffect(() => {
-    const handle = setTimeout(
-      () => setDebounced({ classIds, teacherOverrides, label: "", dateFrom, dateTo, daysOfWeek, startTime, endTime }),
-      400,
-    );
-    return () => clearTimeout(handle);
-  }, [classIds, teacherOverrides, dateFrom, dateTo, daysOfWeek, startTime, endTime]);
-
-  const conflictsEnabled = Boolean(
-    open &&
-      debounced.classIds.length > 0 &&
-      debounced.dateFrom &&
-      debounced.dateTo &&
-      debounced.daysOfWeek.length > 0 &&
-      debounced.startTime &&
-      debounced.endTime,
-  );
-  const { data: conflicts } = useTemporaryScheduleConflictsPreview(
-    debounced,
-    conflictsEnabled,
-    editingBatch?.batchId,
-  );
-  const conflictByClassId = useMemo(() => new Map((conflicts ?? []).map((c) => [c.classId, c.message])), [conflicts]);
-  const hasConflicts = conflictByClassId.size > 0;
-
-  function removeTeacherOverride(classId: string): Record<string, string> {
-    const rest = { ...teacherOverrides };
-    delete rest[classId];
-    return rest;
-  }
-
-  function toggleClass(id: string) {
-    const next = classIds.includes(id) ? classIds.filter((c) => c !== id) : [...classIds, id];
-    setValue("classIds", next, { shouldValidate: true });
-    if (!next.includes(id) && teacherOverrides[id]) {
-      setValue("teacherOverrides", removeTeacherOverride(id));
-    }
-  }
-
-  function setClassTeacherOverride(classId: string, teacherId: string) {
-    if (!teacherId) {
-      setValue("teacherOverrides", removeTeacherOverride(classId), { shouldValidate: true });
-      return;
-    }
-    setValue("teacherOverrides", { ...teacherOverrides, [classId]: teacherId }, { shouldValidate: true });
-  }
-
-  function toggleDay(value: string) {
-    const next = daysOfWeek.includes(value) ? daysOfWeek.filter((d) => d !== value) : [...daysOfWeek, value];
-    setValue("daysOfWeek", next, { shouldValidate: true });
-  }
-
-  function selectGradeBand(band: GradeBand) {
-    const matching = (classes ?? []).filter((c) => c.gradeBand === band).map((c) => c.id);
-    if (matching.length === 0) {
-      toast.error(t("noClassesForBand"));
-      return;
-    }
-    const merged = [...new Set([...classIds, ...matching])];
-    setValue("classIds", merged, { shouldValidate: true });
-  }
-
-  function handleOpenChange(next: boolean) {
-    if (!next) {
-      reset(EMPTY_VALUES);
-      setSchoolFilter("");
-      setTeacherFilter("");
-      setSearch("");
-    }
-    onOpenChange(next);
-  }
-
-  async function onSubmit(values: TemporaryScheduleInput) {
-    if (editingBatch) {
-      await updateSchedule.mutateAsync({ batchId: editingBatch.batchId, input: values });
-    } else {
-      await createSchedule.mutateAsync(values);
-    }
-    handleOpenChange(false);
-  }
-
   const isSaving = createSchedule.isPending || updateSchedule.isPending;
 
+  const weekly = weeklyQuery.data;
+  const dateError = checkDateRange(draft.dateFrom, draft.dateTo);
+  // Cheap and synchronous, so clashes follow every keystroke.
+  const evaluation = useMemo(
+    () => (weekly ? evaluateSchedule(draft, weekly, rowsQuery.data ?? [], editingBatch?.batchId) : null),
+    [draft, weekly, rowsQuery.data, editingBatch?.batchId],
+  );
+  const conflicts = useMemo(() => groupConflicts(evaluation?.conflicts ?? []), [evaluation]);
+
+  const loadError = weeklyQuery.isError || rowsQuery.isError;
+  const isChecking =
+    !weekly || weeklyQuery.isFetching || (!dateError && (!rowsQuery.data || rowsQuery.isFetching));
+  const canSave = Boolean(evaluation?.canSave) && !isChecking && !loadError && !isSaving;
+
+  const teacherNameById = useMemo(
+    () => new Map((allTeachers ?? []).map((teacher) => [teacher.id, teacher.fullName])),
+    [allTeachers],
+  );
+  const activeTeachers = useMemo(
+    () =>
+      (allTeachers ?? [])
+        .filter((teacher) => teacher.isActive)
+        .map((teacher) => ({ id: teacher.id, name: teacher.fullName }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [allTeachers],
+  );
+  const classById = useMemo(() => new Map((classes ?? []).map((c) => [c.id, c])), [classes]);
+  const classNameById = useMemo(
+    () => new Map([...(weekly?.classes ?? []), ...(classes ?? [])].map((c) => [c.id, c.name])),
+    [weekly, classes],
+  );
+  // Grouped by usual teacher, so classes that can clash sit next to each other.
+  const selectedClasses = draft.classIds
+    .map((id) => classById.get(id))
+    .filter((c) => c !== undefined)
+    .sort((a, b) => a.teacherName.localeCompare(b.teacherName) || a.name.localeCompare(b.name));
+
+  function toggleDay(day: number) {
+    setDraft((d) => ({
+      ...d,
+      daysOfWeek: d.daysOfWeek.includes(day) ? d.daysOfWeek.filter((x) => x !== day) : [...d.daysOfWeek, day],
+    }));
+  }
+
+  /** The one-click fix for "this teacher still has another class then". */
+  function conflictAction(group: ConflictGroup): ConflictAction | null {
+    const { conflict } = group;
+    if (!weekly || conflict.kind !== "clash" || conflict.other.source !== "weekly") return null;
+    if (!draft.daysOfWeek.includes(conflict.dayOfWeek)) return null;
+    const otherId = conflict.other.classId;
+    const name = classNameById.get(otherId) ?? "-";
+    return {
+      label: draft.classIds.includes(otherId)
+        ? t("conflict.changeDayToo", { class: name })
+        : t("conflict.moveToo", { class: name }),
+      run: () => {
+        setDraft((d) => moveClassToo(d, weekly, otherId, conflict.dayOfWeek));
+        scrollToClass(otherId);
+      },
+    };
+  }
+
+  function requestClose() {
+    if (isSaving) return;
+    if (JSON.stringify(draft) !== JSON.stringify(initial)) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onOpenChange(false);
+  }
+
+  function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canSave) return;
+    // `mutate`, not `mutateAsync`: a refused save is reported by the hook and
+    // must leave the form open instead of surfacing as an unhandled rejection.
+    const options = { onSuccess: () => onOpenChange(false) };
+    if (editingBatch) updateSchedule.mutate({ batchId: editingBatch.batchId, input: draft }, options);
+    else createSchedule.mutate(draft, options);
+  }
+
+  // Offered only once there is a shared time to go back to; otherwise it would
+  // just blank every line.
+  const canResetToSharedTime =
+    Object.keys(draft.customTimes).length > 0 &&
+    Boolean(draft.defaultTime.startTime && draft.defaultTime.endTime);
+
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{isEditing ? t("editTitle") : t("addTitle")}</DialogTitle>
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestClose())}>
+      <DialogContent className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-3xl">
+        <DialogHeader className="border-b p-4 pr-12">
+          <DialogTitle>{editingBatch ? t("editTitle") : t("addTitle")}</DialogTitle>
+          <DialogDescription>{t("editorDescription")}</DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="label">{t("labelOptional")}</Label>
-            <Input id="label" placeholder={t("labelPlaceholder")} {...register("label")} />
-          </div>
+        <form onSubmit={handleSubmit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
+            <section className="space-y-3">
+              <h3 className="font-medium">{t("stepPeriod")}</h3>
+              <div className="grid gap-3 sm:grid-cols-[1fr_1fr_1.4fr]">
+                <div className="space-y-1.5">
+                  <Label htmlFor="dateFrom">{t("dateFrom")}</Label>
+                  <Input
+                    id="dateFrom"
+                    type="date"
+                    value={draft.dateFrom}
+                    onChange={(e) => {
+                      const dateFrom = e.target.value;
+                      setDraft((d) => ({ ...d, dateFrom }));
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="dateTo">{t("dateTo")}</Label>
+                  <Input
+                    id="dateTo"
+                    type="date"
+                    min={draft.dateFrom || undefined}
+                    aria-invalid={dateError === "endBeforeStart" || dateError === "rangeTooLong"}
+                    value={draft.dateTo}
+                    onChange={(e) => {
+                      const dateTo = e.target.value;
+                      setDraft((d) => ({ ...d, dateTo }));
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="label">{t("labelOptional")}</Label>
+                  <Input
+                    id="label"
+                    placeholder={t("labelPlaceholder")}
+                    value={draft.label}
+                    onChange={(e) => {
+                      const label = e.target.value;
+                      setDraft((d) => ({ ...d, label }));
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t("daysOfWeek")}</Label>
+                <div className="flex flex-wrap gap-1.5">
+                  {dayOptions.map((day) => {
+                    const isOn = draft.daysOfWeek.includes(Number(day.value));
+                    return (
+                      <Button
+                        key={day.value}
+                        type="button"
+                        size="sm"
+                        variant={isOn ? "default" : "outline"}
+                        aria-pressed={isOn}
+                        onClick={() => toggleDay(Number(day.value))}
+                      >
+                        {day.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <p className="text-muted-foreground text-xs">{t("daysOfWeekHint")}</p>
+              </div>
+            </section>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2">
-              <Label htmlFor="dateFrom">{t("dateFrom")}</Label>
-              <Input id="dateFrom" type="date" {...register("dateFrom")} />
-              {errors.dateFrom && <p className="text-destructive text-sm">{errors.dateFrom.message}</p>}
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="dateTo">{t("dateTo")}</Label>
-              <Input id="dateTo" type="date" {...register("dateTo")} />
-              {errors.dateTo && <p className="text-destructive text-sm">{errors.dateTo.message}</p>}
-            </div>
-          </div>
+            <section className="space-y-3">
+              <h3 className="font-medium">{t("stepClasses", { count: draft.classIds.length })}</h3>
+              <ClassPicker
+                classes={classes ?? []}
+                overrides={weekly?.overrides ?? NO_OVERRIDES}
+                teachers={activeTeachers}
+                selectedIds={draft.classIds}
+                onAdd={(ids) => setDraft((d) => addClasses(d, ids))}
+                onRemove={(ids) => setDraft((d) => removeClasses(d, ids))}
+              />
+            </section>
 
-          <div className="space-y-2">
-            <Label>{t("daysOfWeek")}</Label>
-            <div className="flex flex-wrap gap-2">
-              {dayOptions.map((day) => (
-                <Button
-                  key={day.value}
-                  type="button"
-                  size="sm"
-                  variant={daysOfWeek.includes(day.value) ? "default" : "outline"}
-                  onClick={() => toggleDay(day.value)}
-                >
-                  {day.label}
-                </Button>
-              ))}
-            </div>
-            <p className="text-muted-foreground text-xs">{t("daysOfWeekHint")}</p>
-            {errors.daysOfWeek && <p className="text-destructive text-sm">{errors.daysOfWeek.message}</p>}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2">
-              <Label htmlFor="startTime">{t("newStartTime")}</Label>
-              <Input id="startTime" type="time" {...register("startTime")} />
-              {errors.startTime && <p className="text-destructive text-sm">{errors.startTime.message}</p>}
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="endTime">{t("newEndTime")}</Label>
-              <Input id="endTime" type="time" {...register("endTime")} />
-              {errors.endTime && <p className="text-destructive text-sm">{errors.endTime.message}</p>}
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <Label>{t("quickPickByBand")}</Label>
-            <div className="flex flex-wrap gap-2">
-              {GRADE_BAND_OPTIONS.map((band) => (
-                <Button
-                  key={band.value}
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => selectGradeBand(band.value)}
-                >
-                  {band.label}
-                </Button>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label>
-                {t("selectClasses")} ({classIds.length})
-              </Label>
-              {classIds.length > 0 && (
-                <button
-                  type="button"
-                  className="text-muted-foreground text-xs hover:underline"
-                  onClick={() => setValue("classIds", [], { shouldValidate: true })}
-                >
-                  {t("clearSelection")}
-                </button>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <select
-                className="border-input h-8 flex-1 rounded-lg border bg-background px-2 text-sm"
-                value={schoolFilter}
-                onChange={(e) => setSchoolFilter(e.target.value)}
-              >
-                <option value="">{t("allSchools")}</option>
-                {schools?.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="border-input h-8 flex-1 rounded-lg border bg-background px-2 text-sm"
-                value={teacherFilter}
-                onChange={(e) => setTeacherFilter(e.target.value)}
-              >
-                <option value="">{t("allTeachers")}</option>
-                {teachers.map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <Input
-              placeholder={t("searchClassPlaceholder")}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <div className="max-h-48 space-y-1 overflow-y-auto rounded-lg border p-2">
-              {visibleClasses.length === 0 && (
-                <p className="text-muted-foreground py-2 text-center text-sm">{tCommon("empty")}</p>
-              )}
-              {visibleClasses.map((c) => {
-                const conflictMessage = conflictByClassId.get(c.id);
-                const isChecked = classIds.includes(c.id);
-                return (
-                  <div key={c.id} className="rounded px-1 py-1 hover:bg-muted">
-                    <label className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        className="accent-primary size-4"
-                        checked={isChecked}
-                        onChange={() => toggleClass(c.id)}
+            {draft.classIds.length > 0 && (
+              <section className="space-y-3">
+                <h3 className="font-medium">{t("stepTimes")}</h3>
+                <div className="bg-muted/40 space-y-2 rounded-lg border p-3">
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="sharedStartTime">{t("sharedStartTime")}</Label>
+                      <Input
+                        id="sharedStartTime"
+                        type="time"
+                        className="w-32"
+                        value={draft.defaultTime.startTime}
+                        onChange={(e) => {
+                          const startTime = e.target.value;
+                          setDraft((d) => ({ ...d, defaultTime: { ...d.defaultTime, startTime } }));
+                        }}
                       />
-                      <span className="flex-1">{c.name}</span>
-                      <span className="text-muted-foreground text-xs">
-                        {c.schoolName} · {c.teacherName}
-                      </span>
-                    </label>
-                    {isChecked && (
-                      <div className="pl-6 pt-1">
-                        <select
-                          className="border-input h-7 w-full rounded-md border bg-background px-2 text-xs"
-                          value={teacherOverrides[c.id] ?? ""}
-                          onChange={(e) => setClassTeacherOverride(c.id, e.target.value)}
-                        >
-                          <option value="">{t("originalTeacherOption")}</option>
-                          {teachers
-                            .filter(([id]) => id !== c.teacherId)
-                            .map(([id, name]) => (
-                              <option key={id} value={id}>
-                                {name}
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                    )}
-                    {isChecked && conflictMessage && (
-                      <p className="text-destructive pl-6 text-xs">{conflictMessage}</p>
-                    )}
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="sharedEndTime">{t("sharedEndTime")}</Label>
+                      <Input
+                        id="sharedEndTime"
+                        type="time"
+                        className="w-32"
+                        value={draft.defaultTime.endTime}
+                        onChange={(e) => {
+                          const endTime = e.target.value;
+                          setDraft((d) => ({ ...d, defaultTime: { ...d.defaultTime, endTime } }));
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={!evaluation?.sessions.some((s) => s.included && s.weekly)}
+                        onClick={() => setDraft((d) => applyWeeklyTimes(d, evaluation?.sessions ?? []))}
+                      >
+                        {t("useWeeklyTimes")}
+                      </Button>
+                      {canResetToSharedTime && (
+                        <Button type="button" size="sm" variant="ghost" onClick={() => setDraft(clearCustomTimes)}>
+                          {t("resetToSharedTime")}
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-            {errors.classIds && <p className="text-destructive text-sm">{errors.classIds.message}</p>}
+                  <p className="text-muted-foreground text-xs">{t("sharedTimeHint")}</p>
+                </div>
+
+                {evaluation &&
+                  weekly &&
+                  selectedClasses.map((cls) => {
+                    const sessions = evaluation.sessions.filter((s) => s.classId === cls.id);
+                    const planningClass = weekly.classes.find((c) => c.id === cls.id);
+                    const substituteId = draft.teacherOverrides[cls.id] ?? "";
+                    const substituteOptions = activeTeachers.filter(
+                      (teacher) =>
+                        teacher.id === substituteId ||
+                        !planningClass ||
+                        canSubstitute(planningClass, weekly.overrides, teacher.id),
+                    );
+                    // A substitute who has since been deactivated stays selectable here.
+                    if (substituteId && !substituteOptions.some((o) => o.id === substituteId)) {
+                      substituteOptions.push({ id: substituteId, name: teacherNameById.get(substituteId) ?? "-" });
+                    }
+                    const makeUpDayOptions = planningClass
+                      ? ALL_DAYS_OF_WEEK.filter(
+                          (day) =>
+                            !meetsWeeklyOn(planningClass, weekly.overrides, day) &&
+                            !(draft.extraDays[cls.id] ?? []).includes(day),
+                        )
+                      : [];
+                    return (
+                      <ClassScheduleCard
+                        key={cls.id}
+                        classId={cls.id}
+                        className={cls.name}
+                        schoolName={cls.schoolName}
+                        sessions={sessions}
+                        conflicts={conflicts}
+                        timeProblems={evaluation.timeProblems}
+                        hasPeriod={!dateError}
+                        dayLabel={dayLabel}
+                        classNameById={classNameById}
+                        teacherNameById={teacherNameById}
+                        substituteId={substituteId}
+                        substituteOptions={substituteOptions}
+                        makeUpDayOptions={makeUpDayOptions}
+                        conflictAction={conflictAction}
+                        onSubstituteChange={(teacherId) => setDraft((d) => setSubstitute(d, cls.id, teacherId))}
+                        onTimeChange={(key, time) => setDraft((d) => setSessionTime(d, key, time))}
+                        onResetTime={(key) => setDraft((d) => resetSessionTime(d, key))}
+                        onIncludedChange={(key, included) => setDraft((d) => setSessionIncluded(d, key, included))}
+                        onAddMakeUpDay={(day) => setDraft((d) => addExtraDay(d, cls.id, day))}
+                        onRemoveMakeUpDay={(day) => setDraft((d) => removeExtraDay(d, cls.id, day))}
+                        onRemove={() => setDraft((d) => removeClasses(d, [cls.id]))}
+                      />
+                    );
+                  })}
+              </section>
+            )}
           </div>
 
-          <DialogFooter>
-            <Button type="submit" disabled={isSaving || hasConflicts}>
-              {isSaving ? tCommon("saving") : tCommon("save")}
-            </Button>
-          </DialogFooter>
+          <div className="bg-muted/50 flex flex-col gap-3 rounded-b-xl border-t p-4 sm:flex-row sm:items-center">
+            <SaveStatus
+              evaluation={evaluation}
+              selectedCount={draft.classIds.length}
+              classNameById={classNameById}
+              isChecking={isChecking}
+              loadError={loadError}
+              onRetry={() => {
+                weeklyQuery.refetch();
+                if (!dateError) rowsQuery.refetch();
+              }}
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={requestClose} disabled={isSaving}>
+                {tCommon("cancel")}
+              </Button>
+              <Button type="submit" disabled={!canSave}>
+                {isSaving ? tCommon("saving") : tCommon("save")}
+              </Button>
+            </div>
+          </div>
         </form>
+
+        {/* Nested, so Escape and outside clicks reach only this prompt while
+            it is open. */}
+        <ConfirmDialog
+          open={confirmDiscard}
+          onOpenChange={setConfirmDiscard}
+          title={t("discard.title")}
+          description={t("discard.description")}
+          confirmLabel={t("discard.confirm")}
+          onConfirm={() => {
+            setConfirmDiscard(false);
+            onOpenChange(false);
+          }}
+        />
       </DialogContent>
     </Dialog>
   );
+}
+
+/** Says in one place why Save is disabled — the offending class may be scrolled
+ * out of view, so it is named here and can be jumped to. */
+function SaveStatus({
+  evaluation,
+  selectedCount,
+  classNameById,
+  isChecking,
+  loadError,
+  onRetry,
+}: {
+  evaluation: Evaluation | null;
+  selectedCount: number;
+  classNameById: Map<string, string>;
+  isChecking: boolean;
+  loadError: boolean;
+  onRetry: () => void;
+}) {
+  const t = useTranslations("admin.temporarySchedules");
+
+  function line(
+    tone: "muted" | "error" | "warning" | "success",
+    message: React.ReactNode,
+    classIds: string[] = [],
+  ) {
+    const Icon = { muted: Info, error: AlertCircle, warning: AlertTriangle, success: CheckCircle2 }[tone];
+    return (
+      <div
+        role="status"
+        className={cn(
+          "flex min-w-0 flex-1 items-start gap-2 text-sm",
+          tone === "muted" && "text-muted-foreground",
+          tone === "error" && "text-destructive",
+          tone === "warning" && "text-amber-600 dark:text-amber-500",
+          tone === "success" && "text-emerald-600 dark:text-emerald-500",
+        )}
+      >
+        {isChecking && tone === "muted" ? (
+          <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" />
+        ) : (
+          <Icon className="mt-0.5 size-4 shrink-0" />
+        )}
+        <div className="min-w-0 space-y-1">
+          <p>{message}</p>
+          {classIds.length > 0 && (
+            <div className="flex max-h-16 flex-wrap gap-1 overflow-y-auto">
+              {classIds.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="cursor-pointer rounded border border-current px-1.5 py-0.5 text-xs hover:underline"
+                  onClick={() => scrollToClass(id)}
+                >
+                  {classNameById.get(id) ?? "-"}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return line(
+      "error",
+      <>
+        {t("status.loadError")}{" "}
+        <button type="button" className="cursor-pointer underline" onClick={onRetry}>
+          {t("status.retry")}
+        </button>
+      </>,
+    );
+  }
+  if (selectedCount === 0) return line("muted", t("status.pickClass"));
+  if (evaluation?.dateError === "missingDates") return line("muted", t("status.missingDates"));
+  if (evaluation?.dateError === "endBeforeStart") return line("error", t("status.endBeforeStart"));
+  if (evaluation?.dateError === "rangeTooLong") {
+    return line("error", t("status.rangeTooLong", { days: MAX_RANGE_DAYS }));
+  }
+  if (!evaluation || isChecking) return line("muted", t("status.checking"));
+
+  const classIdsOf = (keys: Iterable<string>) => [...new Set([...keys].map((key) => key.split(":")[0]))];
+  const invalidKeys = [...evaluation.timeProblems].filter(([, p]) => p === "endNotAfterStart").map(([k]) => k);
+  const missingCount = evaluation.timeProblems.size - invalidKeys.length;
+
+  if (evaluation.conflicts.length > 0) {
+    const ids = classIdsOf(evaluation.conflicts.map((c) => c.key));
+    return line("error", t("status.conflicts", { count: ids.length }), ids);
+  }
+  if (invalidKeys.length > 0) {
+    return line("error", t("status.invalidTimes", { count: invalidKeys.length }), classIdsOf(invalidKeys));
+  }
+  if (missingCount > 0) {
+    return line(
+      "muted",
+      t("status.missingTimes", { count: missingCount }),
+      classIdsOf(evaluation.timeProblems.keys()),
+    );
+  }
+  if (evaluation.rows.length === 0) return line("warning", t("status.nothingToSave"));
+
+  const savedClassCount = selectedCount - evaluation.classIdsWithoutMeetings.length;
+  const ready = t("status.ready", { meetings: evaluation.rows.length, classes: savedClassCount });
+  return evaluation.classIdsWithoutMeetings.length > 0
+    ? line(
+        "warning",
+        `${ready} ${t("status.skipped", { count: evaluation.classIdsWithoutMeetings.length })}`,
+        evaluation.classIdsWithoutMeetings,
+      )
+    : line("success", ready);
 }
