@@ -84,6 +84,9 @@ export default function TodayPage() {
             <span className="text-muted-foreground block text-xs">
               {t("lessonPlanDueHint")}
             </span>
+            <span className="text-muted-foreground mt-1.5 block text-xs">
+              {t("lessonPlanDueNote")}
+            </span>
           </span>
         </Link>
       )}

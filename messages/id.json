@@ -105,7 +105,8 @@
       "studentCount": "Total siswa"
     },
     "lessonPlanDue": "{count} kelas belum punya lesson plan 2 minggu ke depan",
-    "lessonPlanDueHint": "Ini bukan daftar tugas tetap — tiap kelas butuh lesson plan yang selalu ready minimal 2 minggu ke depan, jadi angka ini bisa tetap muncul biarpun kamu udah bikin lesson plan minggu ini kalau kelasnya masih ketinggalan jauh. Cek Plan buat lihat kelas mana yang paling butuh.",
+    "lessonPlanDueHint": "Ini pengingat, bukan syarat buat mulai kelas. Tiap kelas yang kamu ampu sebaiknya selalu punya lesson plan minimal 2 minggu ke depan, jadi angkanya bisa tetap muncul walau kamu sudah bikin satu minggu ini. Ketuk untuk lihat kelas mana yang paling butuh.",
+    "lessonPlanDueNote": "Belum sempat bikin lesson plan? Kelas hari ini tetap bisa langsung \"Mulai Kelas\", draft lesson plan dibuat otomatis. Kalau gantiin tutor lain, kelasnya baru muncul di sini setelah admin assign kamu.",
     "loadError": {
       "title": "Gagal Memuat Data",
       "description": "Terjadi kesalahan. Coba refresh halaman."
@@ -619,6 +620,8 @@
       "daysOfWeekHint": "Tiap kelas cuma diubah di hari rutinnya yang aktif di sini — hari lain nggak kesentuh.",
       "quickPickByBand": "Pilih cepat:",
       "noClassesForBand": "Belum ada kelas yang ditandai grade band ini — set dulu di form Edit Kelas, atau pilih manual di bawah",
+      "quickPickTeacherTraining": "Guru & Staff",
+      "noTeacherTrainingClasses": "Belum ada Kelas Guru & Staff yang aktif",
       "selectShown": "Pilih semua yang tampil ({count})",
       "clearSelection": "Kosongkan pilihan",
       "allSchools": "Semua sekolah",
